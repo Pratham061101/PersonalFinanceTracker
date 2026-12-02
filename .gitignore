@@ -1,0 +1,26 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Credentials
+.env
+.env.*
+!.env.example
+*service-account*.json
+*credentials*.json
+*secret*.json
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Financial data
+*.csv
+*.xls
+*.xlsx
+
+# Other
+.DS_Store
