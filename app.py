@@ -73,6 +73,60 @@ def already_present(candidate,existing):
             return True
     return False
 
+ACCOUNT_HEADERS=['account','opening_balance','as_of_date']
+
+def accounts_sheet():
+    info=json.loads(os.environ['GOOGLE_SERVICE_ACCOUNT_JSON'])
+    credentials=Credentials.from_service_account_info(info,scopes=['https://www.googleapis.com/auth/spreadsheets'])
+    service=build('sheets','v4',credentials=credentials,cache_discovery=False)
+    sid=os.environ['SPREADSHEET_ID']
+    meta=service.spreadsheets().get(spreadsheetId=sid,fields='sheets(properties(title))').execute()
+    if not any(x['properties']['title']=='Accounts' for x in meta.get('sheets',[])):
+        service.spreadsheets().batchUpdate(spreadsheetId=sid,body={'requests':[{'addSheet':{'properties':{'title':'Accounts'}}}]}).execute()
+        service.spreadsheets().values().update(spreadsheetId=sid,range='Accounts!A1:C1',valueInputOption='RAW',body={'values':[ACCOUNT_HEADERS]}).execute()
+    return service.spreadsheets().values(),sid
+
+def get_accounts():
+    api,sid=accounts_sheet()
+    rows=api.get(spreadsheetId=sid,range='Accounts!A:C').execute().get('values',[])
+    if not rows:
+        api.update(spreadsheetId=sid,range='Accounts!A1:C1',valueInputOption='RAW',body={'values':[ACCOUNT_HEADERS]}).execute()
+        return []
+    if rows[0]!=ACCOUNT_HEADERS:raise RuntimeError('Accounts sheet headers differ from expected account,opening_balance,as_of_date')
+    return [dict(zip(ACCOUNT_HEADERS,r+['']*(3-len(r)))) for r in rows[1:] if r]
+
+@app.context_processor
+def inject_accounts():
+    # Read-only pages still render if the Accounts tab is temporarily unavailable.
+    try:return {'configured_accounts':get_accounts()}
+    except Exception:
+        app.logger.exception('Accounts read failed')
+        return {'configured_accounts':[]}
+
+@app.post('/accounts/opening')
+@login_required
+def set_opening_balance():
+    try:
+        name=request.form.get('account','').strip()
+        opening=Decimal(request.form.get('opening_balance',''))
+        start=date.fromisoformat(request.form.get('as_of_date',''))
+        if not name or len(name)>80 or not opening.is_finite() or abs(opening)>Decimal('999999999999'):
+            raise ValueError('Invalid account name or opening balance')
+        api,sid=accounts_sheet()
+        values=api.get(spreadsheetId=sid,range='Accounts!A:C').execute().get('values',[])
+        matches=[i for i,row in enumerate(values) if i>0 and row and row[0].casefold()==name.casefold()]
+        if len(matches)>1:raise ValueError('Duplicate account definitions found; resolve in Google Sheets')
+        new=[name,str(opening.quantize(Decimal('0.01'))),start.isoformat()]
+        if matches:
+            row_num=matches[0]+1
+            api.update(spreadsheetId=sid,range=f'Accounts!A{row_num}:C{row_num}',valueInputOption='RAW',body={'values':[new]}).execute()
+        else:
+            api.append(spreadsheetId=sid,range='Accounts!A:C',valueInputOption='RAW',insertDataOption='INSERT_ROWS',body={'values':[new]}).execute()
+        flash('Account opening balance saved.','success')
+    except (ValueError,InvalidOperation) as e:flash('Account setup error: '+str(e),'error')
+    except Exception:app.logger.exception('Account setup failed');flash('Unable to save account setup.','error')
+    return redirect(url_for('index'))
+
 def csrf():
     if 'csrf' not in session:session['csrf']=secrets.token_urlsafe(32)
     return session['csrf']
@@ -167,7 +221,7 @@ def index():
         app.logger.exception('Google Sheets read failed');return 'Unable to access spreadsheet. Check server configuration and sheet permissions.',503
     income=sum(Decimal(r['amount']) for r in rows if r['type']=='Income')
     expense=sum(Decimal(r['amount']) for r in rows if r['type']=='Expense')
-    return render_template('index.html',rows=list(reversed(rows[-100:])),income=income,expense=expense,balance=income-expense)
+    return render_template('index.html',rows=list(reversed(rows)),income=income,expense=expense,balance=income-expense)
 
 @app.post('/add')
 @login_required
@@ -213,7 +267,7 @@ def import_preview():
         exp=sum(Decimal(r['amount']) for r in allrows if r['type']=='Expense')
         incoming=sum(Decimal(r['amount']) for r in unique if r['type']=='Income')
         outgoing=sum(Decimal(r['amount']) for r in unique if r['type']=='Expense')
-        return render_template('index.html',rows=list(reversed(allrows[-100:])),income=inc,
+        return render_template('index.html',rows=list(reversed(allrows)),income=inc,
                                expense=exp,balance=inc-exp,import_preview=unique,
                                import_token=signed_preview(unique),import_duplicates=duplicates,
                                import_income=incoming,import_expense=outgoing,import_source=source)
