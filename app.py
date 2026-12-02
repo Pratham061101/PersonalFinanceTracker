@@ -4,6 +4,7 @@ import io
 import json
 import os
 import secrets
+import re
 from datetime import date, datetime
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 from statement_parser import parse_statement
@@ -95,13 +96,38 @@ def get_accounts():
     if rows[0]!=ACCOUNT_HEADERS:raise RuntimeError('Accounts sheet headers differ from expected account,opening_balance,as_of_date')
     return [dict(zip(ACCOUNT_HEADERS,r+['']*(3-len(r)))) for r in rows[1:] if r]
 
+BUDGET_HEADERS=['month','amount','currency']
+
+def budget_sheet():
+    raw=os.environ['GOOGLE_SERVICE_ACCOUNT_JSON']
+    creds=Credentials.from_service_account_info(json.loads(raw),scopes=['https://www.googleapis.com/auth/spreadsheets'])
+    service=build('sheets','v4',credentials=creds,cache_discovery=False)
+    sid=os.environ['SPREADSHEET_ID']
+    meta=service.spreadsheets().get(spreadsheetId=sid,fields='sheets(properties(title))').execute()
+    if not any(t['properties']['title']=='Budgets' for t in meta.get('sheets',[])):
+        service.spreadsheets().batchUpdate(spreadsheetId=sid,body={'requests':[{'addSheet':{'properties':{'title':'Budgets'}}}]}).execute()
+    api=service.spreadsheets().values()
+    values=api.get(spreadsheetId=sid,range='Budgets!A:C').execute().get('values',[])
+    if not values:
+        api.update(spreadsheetId=sid,range='Budgets!A1:C1',valueInputOption='RAW',body={'values':[BUDGET_HEADERS]}).execute()
+        values=[BUDGET_HEADERS]
+    if values[0]!=BUDGET_HEADERS:
+        raise RuntimeError('Budgets sheet must have headers: month,amount,currency')
+    return api,sid,values
+
+def get_budgets():
+    _,_,values=budget_sheet()
+    return [dict(zip(BUDGET_HEADERS,row+['']*(3-len(row)))) for row in values[1:] if row]
+
 @app.context_processor
 def inject_accounts():
     # Read-only pages still render if the Accounts tab is temporarily unavailable.
-    try:return {'configured_accounts':get_accounts()}
-    except Exception:
-        app.logger.exception('Accounts read failed')
-        return {'configured_accounts':[]}
+    context={'configured_accounts':[],'configured_budgets':[]}
+    try:context['configured_accounts']=get_accounts()
+    except Exception:app.logger.exception('Accounts read failed')
+    try:context['configured_budgets']=get_budgets()
+    except Exception:app.logger.exception('Budgets read failed')
+    return context
 
 def csrf():
     if 'csrf' not in session:session['csrf']=secrets.token_urlsafe(32)
@@ -118,6 +144,28 @@ def login_required(f):
         if session.get('email') not in ALLOWED_EMAILS:return redirect(url_for('login'))
         return f(*a,**kw)
     return wrapper
+
+@app.post('/budgets/save')
+@login_required
+def save_month_budget():
+    try:
+        month=request.form.get('month','').strip()
+        if not re.fullmatch(r'\d{4}-(0[1-9]|1[0-2])',month):raise ValueError('Invalid month')
+        value=Decimal(request.form.get('amount',''))
+        if not value.is_finite() or value<=0 or value>Decimal('999999999999'):raise ValueError('Invalid budget amount')
+        api,sid,values=budget_sheet()
+        matches=[i for i,row in enumerate(values) if i>0 and row and row[0]==month]
+        if len(matches)>1:raise ValueError('Duplicate budget month found in sheet')
+        record=[month,str(value.quantize(Decimal('0.01'))),'INR']
+        if matches:
+            n=matches[0]+1
+            api.update(spreadsheetId=sid,range=f'Budgets!A{n}:C{n}',valueInputOption='RAW',body={'values':[record]}).execute()
+        else:
+            api.append(spreadsheetId=sid,range='Budgets!A:C',valueInputOption='RAW',insertDataOption='INSERT_ROWS',body={'values':[record]}).execute()
+        flash('Monthly budget saved to Google Sheets.','success')
+    except (ValueError,InvalidOperation) as exc:flash(str(exc),'error')
+    except Exception:app.logger.exception('Budget save failed');flash('Unable to save budget.','error')
+    return redirect(url_for('index'))
 
 @app.post('/accounts/opening')
 @login_required
