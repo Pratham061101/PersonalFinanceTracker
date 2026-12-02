@@ -20,11 +20,11 @@ app = Flask(__name__)
 app.secret_key = os.environ.get('FLASK_SECRET_KEY', '')
 if not app.secret_key:
     raise RuntimeError('Set FLASK_SECRET_KEY')
-app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=os.getenv('COOKIE_SECURE','true').lower() == 'true', MAX_CONTENT_LENGTH=2*1024*1024)
+app.config.update(PERMANENT_SESSION_LIFETIME=__import__('datetime').timedelta(hours=12), SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=os.getenv('COOKIE_SECURE','true').lower() == 'true', MAX_CONTENT_LENGTH=2*1024*1024)
 BASE_URL = os.environ.get('BASE_URL','http://localhost:5000').rstrip('/')
-ALLOWED_EMAIL = os.environ.get('ALLOWED_EMAIL','').lower().strip()
-if not ALLOWED_EMAIL:
-    raise RuntimeError('Set ALLOWED_EMAIL')
+ALLOWED_EMAILS = {e.strip().lower() for e in os.getenv('ALLOWED_EMAILS', os.getenv('ALLOWED_EMAIL','')).split(',') if e.strip()}
+if not ALLOWED_EMAILS:
+    raise RuntimeError('Set ALLOWED_EMAILS')
 oauth = OAuth(app)
 oauth.register(name='google', client_id=os.getenv('GOOGLE_CLIENT_ID'), client_secret=os.getenv('GOOGLE_CLIENT_SECRET'), server_metadata_url='https://accounts.google.com/.well-known/openid-configuration', client_kwargs={'scope':'openid email profile'})
 HEADERS = ['id','date','type','category','description','amount','account','fingerprint','created_at']
@@ -78,12 +78,14 @@ def csrf():
     return session['csrf']
 app.jinja_env.globals['csrf_token']=csrf
 
+def new_submission_token():
+    return URLSafeTimedSerializer(app.secret_key,salt='manual-add-v1').dumps(secrets.token_urlsafe(24))
+app.jinja_env.globals['submission_token']=new_submission_token
+
 def login_required(f):
     @wraps(f)
     def wrapper(*a,**kw):
-        if os.getenv('LOCAL_DEV_MODE') == 'true' and request.remote_addr in ('127.0.0.1', '::1'):
-            return f(*a, **kw)
-        if session.get('email') != ALLOWED_EMAIL:return redirect(url_for('login'))
+        if session.get('email') not in ALLOWED_EMAILS:return redirect(url_for('login'))
         return f(*a,**kw)
     return wrapper
 
@@ -122,7 +124,7 @@ def check_csrf():
 
 @app.get('/login')
 def login():
-    if session.get('email') == ALLOWED_EMAIL:return redirect(url_for('index'))
+    if session.get('email') in ALLOWED_EMAILS:return redirect(url_for('index'))
     return render_template('login.html')
 
 @app.get('/auth/google')
@@ -133,10 +135,10 @@ def auth_google():
 def callback():
     token=oauth.google.authorize_access_token()
     user=token.get('userinfo') or oauth.google.userinfo(token=token)
-    if not user.get('email_verified') or user.get('email','').lower()!=ALLOWED_EMAIL:
+    if not user.get('email_verified') or user.get('email','').lower() not in ALLOWED_EMAILS:
         session.clear()
         return 'This Google account is not authorized.',403
-    session.clear();session['email']=ALLOWED_EMAIL
+    session.clear();session.permanent=True;session['email']=user['email'].lower()
     return redirect(url_for('index'))
 
 @app.post('/logout')
@@ -171,10 +173,16 @@ def index():
 @login_required
 def add():
     try:
+        token=request.form.get('submission_token','')
+        nonce=URLSafeTimedSerializer(app.secret_key,salt='manual-add-v1').loads(token,max_age=3600)
         row=transaction(*(request.form.get(k,'') for k in ('date','type','category','description','amount','account')))
-        read_rows();append_rows([row]);flash('Transaction saved.')
-    except ValueError as e:flash(str(e))
-    except Exception:app.logger.exception('Save failed');flash('Could not save transaction. Check configuration.')
+        row['fingerprint']='manual:'+hashlib.sha256((session.get('email','')+'|'+nonce).encode()).hexdigest()
+        if any(r.get('fingerprint')==row['fingerprint'] for r in read_rows()):
+            flash('This transaction was already saved. No duplicate added.','info')
+        else:
+            append_rows([row]);flash('Transaction saved successfully.','success')
+    except (ValueError,BadSignature,SignatureExpired) as e:flash('Invalid or expired submission. Reload and try again.','error')
+    except Exception:app.logger.exception('Save failed');flash('Could not save transaction. Check configuration.','error')
     return redirect(url_for('index'))
 
 def signed_preview(rows):
