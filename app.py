@@ -103,6 +103,22 @@ def inject_accounts():
         app.logger.exception('Accounts read failed')
         return {'configured_accounts':[]}
 
+def csrf():
+    if 'csrf' not in session:session['csrf']=secrets.token_urlsafe(32)
+    return session['csrf']
+app.jinja_env.globals['csrf_token']=csrf
+
+def new_submission_token():
+    return URLSafeTimedSerializer(app.secret_key,salt='manual-add-v1').dumps(secrets.token_urlsafe(24))
+app.jinja_env.globals['submission_token']=new_submission_token
+
+def login_required(f):
+    @wraps(f)
+    def wrapper(*a,**kw):
+        if session.get('email') not in ALLOWED_EMAILS:return redirect(url_for('login'))
+        return f(*a,**kw)
+    return wrapper
+
 @app.post('/accounts/opening')
 @login_required
 def set_opening_balance():
@@ -126,22 +142,6 @@ def set_opening_balance():
     except (ValueError,InvalidOperation) as e:flash('Account setup error: '+str(e),'error')
     except Exception:app.logger.exception('Account setup failed');flash('Unable to save account setup.','error')
     return redirect(url_for('index'))
-
-def csrf():
-    if 'csrf' not in session:session['csrf']=secrets.token_urlsafe(32)
-    return session['csrf']
-app.jinja_env.globals['csrf_token']=csrf
-
-def new_submission_token():
-    return URLSafeTimedSerializer(app.secret_key,salt='manual-add-v1').dumps(secrets.token_urlsafe(24))
-app.jinja_env.globals['submission_token']=new_submission_token
-
-def login_required(f):
-    @wraps(f)
-    def wrapper(*a,**kw):
-        if session.get('email') not in ALLOWED_EMAILS:return redirect(url_for('login'))
-        return f(*a,**kw)
-    return wrapper
 
 def delete_transaction_by_id(identifier):
     # Delete a single matching row from the Transactions worksheet, not the entire range.
