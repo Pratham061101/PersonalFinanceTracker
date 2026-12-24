@@ -13,7 +13,7 @@ from functools import wraps
 from urllib.parse import urlparse
 
 from authlib.integrations.flask_client import OAuth
-from flask import Flask, flash, redirect, render_template, request, session, url_for
+from flask import Flask, flash, redirect, render_template, request, session, url_for, jsonify
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
 
@@ -260,6 +260,74 @@ def transaction(day,kind,category,description,amount,account, fingerprint=''):
     if kind not in ('Income','Expense','Investment','Transfer','Investment Redemption','Refund'):raise ValueError('Invalid transaction type')
     if not category.strip() or not account.strip():raise ValueError('Category and account are required')
     return dict(id=secrets.token_hex(12),date=day,type=kind,category=category.strip()[:80],description=description.strip()[:300],amount=normalize_amount(amount),account=account.strip()[:80],fingerprint=fingerprint,created_at=datetime.utcnow().isoformat()+'Z')
+
+def update_transaction_by_id(identifier, fields):
+    """Update one existing row by stable ID; never rely on UI row order."""
+    api, sid = sheet()
+    values = api.get(spreadsheetId=sid, range='Transactions!A:I').execute().get('values', [])
+    matches = [i for i, row in enumerate(values) if i > 0 and row and row[0] == identifier]
+    if len(matches) != 1:
+        raise ValueError('Transaction not found or ID is not unique')
+    i = matches[0]
+    original = dict(zip(HEADERS, values[i] + [''] * (len(HEADERS) - len(values[i]))))
+    revised = transaction(*(fields.get(k, '') for k in ('date','type','category','description','amount','account')))
+    revised['id'] = original['id']
+    revised['created_at'] = original['created_at']
+    revised['fingerprint'] = original['fingerprint']
+    api.update(spreadsheetId=sid, range=f'Transactions!A{i+1}:I{i+1}',
+               valueInputOption='RAW', body={'values': [[revised[k] for k in HEADERS]]}).execute()
+
+@app.post('/transactions/edit')
+@login_required
+def edit_transaction():
+    try:
+        identifier = request.form.get('id', '').strip()
+        if not identifier: raise ValueError('Missing transaction ID')
+        update_transaction_by_id(identifier, request.form)
+        flash('Transaction updated successfully.', 'success')
+    except (ValueError, InvalidOperation) as exc:
+        flash(str(exc), 'error')
+    except Exception:
+        app.logger.exception('Transaction edit failed')
+        flash('Could not update transaction.', 'error')
+    return redirect(url_for('index'))
+
+@app.post('/transactions/batch')
+@login_required
+def add_batch():
+    try:
+        token = request.form.get('submission_token', '')
+        nonce = URLSafeTimedSerializer(app.secret_key, salt='manual-add-v1').loads(token, max_age=3600)
+        items = json.loads(request.form.get('batch_rows', ''))
+        if not isinstance(items, list) or not 1 <= len(items) <= 100:
+            raise ValueError('Batch must contain 1 to 100 transactions')
+        fields = ('date','type','category','description','amount','account')
+        rows = []
+        for i, item in enumerate(items):
+            if not isinstance(item, dict): raise ValueError(f'Row {i+1}: invalid data')
+            try:
+                row = transaction(*(str(item.get(k, '')) for k in fields))
+            except (ValueError, InvalidOperation) as exc:
+                raise ValueError(f'Row {i+1}: {exc}') from exc
+            row['fingerprint'] = 'batch:' + hashlib.sha256((session['email']+'|'+nonce+'|'+str(i)).encode()).hexdigest()
+            rows.append(row)
+        existing = {r.get('fingerprint') for r in read_rows()}
+        # A retry after a partially successful request adds only missing rows.
+        fresh = [r for r in rows if r['fingerprint'] not in existing]
+        append_rows(fresh)
+        message = f'Saved {len(fresh)} transactions. {len(rows)-len(fresh)} already saved.'
+        if request.headers.get('X-Requested-With') == 'XMLHttpRequest': return jsonify(ok=True, message=message)
+        flash(message, 'success')
+    except (ValueError, InvalidOperation, BadSignature, SignatureExpired, json.JSONDecodeError) as exc:
+        message = 'Batch not saved: ' + str(exc)
+        if request.headers.get('X-Requested-With') == 'XMLHttpRequest': return jsonify(ok=False, message=message), 400
+        flash(message, 'error')
+    except Exception:
+        app.logger.exception('Batch save failed')
+        message = 'Batch save failed. Check transactions before retrying.'
+        if request.headers.get('X-Requested-With') == 'XMLHttpRequest': return jsonify(ok=False, message=message), 503
+        flash(message, 'error')
+    return redirect(url_for('index'))
 
 @app.get('/')
 @login_required

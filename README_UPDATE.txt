@@ -1,17 +1,31 @@
-MyFinance Consolidated Update (based on your uploaded app.py and index.html)
+MyFinance transaction-management update
 
-BACK UP your code and Google Sheets before updating. Replace ONLY app.py and templates/index.html. Keep statement_parser.py, login.html, requirements.txt, and Render environment variables unchanged.
+Files to replace:
+  app.py
+  templates/index.html
+Files unchanged:
+  statement_parser.py
+  requirements.txt
 
-Changes:
-- Main Type drives a Subcategory dropdown, with your six sets of options plus Other.
-- Spending donut layout has improved legend spacing and shows amounts and percentages.
-- Accounts page displays saved opening balance, date, movement and included transaction count.
-- Monthly budgets are saved in the Google Sheets Budgets tab (month,amount,currency), shared across devices. Browser localStorage is no longer used.
+New features:
+- Sort recent and all transactions by clicking any column header; newest date first by default.
+- Batch add up to 100 transactions using one Google Sheets append request.
+- Edit existing transactions by stable ID, preserving ID, fingerprint and created_at.
+- Edit and Delete actions on transaction tables.
+- Kotak remains the default account for new entries.
+- Batch form retains entered rows when the save request returns an error.
 
-If the Budgets tab already exists with incompatible columns, first BACK IT UP and adjust its row 1 to: month | amount | currency. Do not delete existing values blindly.
+Before deployment:
+1. Back up the Transactions, Accounts and Budgets tabs in Google Sheets.
+2. Back up your existing app.py and templates/index.html.
+3. Keep .env, service-account keys, and credentials out of Git.
+4. Activate your virtual environment and run: python -m pip install -r requirements.txt
+5. Run: python -m py_compile app.py
+6. Run: python app.py
+7. Test sorting, batch save, retry, edit and delete with dummy entries.
+8. Only then commit and push the two changed files.
 
-Opening balance is the balance immediately BEFORE transactions dated on or after the selected date. Example: 50,000 opening balance on 2026-12-02, and 18,000 outflows dated 2026-12-02 => 32,000 calculated balance. Earlier transactions are excluded.
-
-Known limits: Transfers are still one-sided, investment contributions are not market valuations, and existing imported categories are not automatically changed. Budget saving uses Google Sheets, which is not a transactional database.
-
-Test locally with dummy data before git push and Render deployment. Python and JS syntax checked; live Google Sheets not tested.
+Notes:
+- Batch submission is one Sheets append call, not a database transaction. Google Sheets does not provide database-style rollback.
+- Concurrent edits/deletes from multiple devices are not fully protected by row-version locking. Avoid simultaneous edits to the same transaction.
+- This package has passed Python, JavaScript syntax and Jinja template parsing checks, but live Google Sheets and browser end-to-end tests were not available here.
